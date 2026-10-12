@@ -42,6 +42,8 @@ const state = {
     conversationId: sessionStorage.getItem('conversationId') || null,
     conversations: [],   // [{ id, title, lastActivity }]
     latestPlan: null,
+    latestDiff: null,            // { kind, lines, stats, unified } from the most recent plan-final event
+    planView: 'full',            // 'full' or 'diff' — which pane the Latest-plan toggle is showing
     streaming: false,
     abortController: null,
     currentTurn: null,   // { bubble, agentContent, currentAgent, route, aggregatorBuffer, planRenderTimer }
@@ -62,6 +64,8 @@ const chatEmpty = document.getElementById('chat-empty');
 const planScroll = document.getElementById('plan-scroll');
 const planEmpty = document.getElementById('plan-empty');
 const planMeta = document.getElementById('plan-meta');
+const planViewToggle = document.getElementById('plan-view-toggle');
+const planDiffBadge = document.getElementById('plan-diff-badge');
 const form = document.getElementById('plan-form');
 const requestInput = document.getElementById('request-input');
 const providerSelect = document.getElementById('provider-select');
@@ -277,6 +281,11 @@ async function loadConversation(id) {
                 assistantIndex++;
             }
         }
+        // No live diff for a restored conversation — hide the toggle until the next
+        // turn lands with a plan-final+diff payload.
+        state.latestDiff = null;
+        state.planView = 'full';
+        syncPlanViewToggle();
         renderPlan(data.latestPlan);
 
         // Reflect the persisted approval toggle in the composer checkbox.
@@ -337,6 +346,9 @@ function clearChat() {
 }
 function clearPlan() {
     state.latestPlan = null;
+    state.latestDiff = null;
+    state.planView = 'full';
+    syncPlanViewToggle();
     renderPlan(null);
 }
 function updateChatEmptyState() {
@@ -468,19 +480,102 @@ function switchAgentDetailsTab(bubble, name) {
 // ─────────────────────────────────────────────────────────────────────────
 function renderPlan(markdown, opts) {
     state.latestPlan = markdown || null;
+    // Any streaming render falls back to Full view — the diff isn't computed until
+    // the server-side plan-final event lands with the delta payload.
+    if (opts && opts.streaming) {
+        state.planView = 'full';
+        syncPlanViewToggle();
+    }
     if (!markdown) {
         planScroll.innerHTML = '<div class="plan-empty" id="plan-empty">The current travel plan will appear here.</div>';
         planMeta.textContent = '';
         planScroll.classList.remove('streaming');
         return;
     }
-    planScroll.innerHTML = `<div class="markdown-body">${marked.parse(markdown)}</div>`;
+    if (state.planView === 'diff' && state.latestDiff) {
+        renderDiffView(state.latestDiff);
+    } else {
+        planScroll.innerHTML = `<div class="markdown-body">${marked.parse(markdown)}</div>`;
+    }
     if (opts && opts.streaming) {
         planScroll.classList.add('streaming');
     } else {
         planScroll.classList.remove('streaming');
         planMeta.textContent = 'Updated ' + new Date().toLocaleTimeString();
     }
+}
+
+/// <summary>
+/// Writes the current state.latestDiff into the plan pane. Falls back to a muted
+/// placeholder when the diff kind is "no_change" (common on Reaudit routes that
+/// approved without edits).
+/// </summary>
+function renderDiffView(diff) {
+    if (!diff || diff.kind === 'no_change') {
+        planScroll.innerHTML = '<div class="plan-diff-empty">No changes from the previous plan.</div>';
+        return;
+    }
+    const lines = (diff.lines || []).map(renderDiffLine).join('');
+    planScroll.innerHTML = `<div class="plan-diff">${lines}</div>`;
+}
+
+function renderDiffLine(line) {
+    const gutter = line.op === 'added' ? '+'
+        : line.op === 'removed' ? '-'
+        : line.op === 'modified' ? '~'
+        : ' ';
+    let content;
+    if (line.op === 'modified' && Array.isArray(line.inline)) {
+        content = line.inline.map(w => {
+            if (w.op === 'context') return escapeHtml(w.text);
+            return `<span class="plan-diff-word op-${w.op}">${escapeHtml(w.text)}</span>`;
+        }).join('');
+    } else {
+        content = escapeHtml(line.text || '');
+    }
+    return `<div class="plan-diff-line op-${line.op}"><span class="gutter">${gutter}</span><span class="content">${content}</span></div>`;
+}
+
+function escapeHtml(s) {
+    return (s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/// <summary>
+/// Shows/hides the Full/Diff toggle and reflects the current state.planView
+/// selection + the delta count badge. Called whenever latestDiff or planView
+/// changes.
+/// </summary>
+function syncPlanViewToggle() {
+    if (!planViewToggle) return;
+    const hasUsefulDiff = state.latestDiff && state.latestDiff.kind !== 'no_change';
+    planViewToggle.hidden = !hasUsefulDiff;
+    if (!hasUsefulDiff) {
+        state.planView = 'full';
+        return;
+    }
+    planViewToggle.querySelectorAll('.plan-view-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.view === state.planView);
+    });
+    const stats = state.latestDiff.stats || {};
+    const delta = (stats.added || 0) + (stats.removed || 0) + (stats.modified || 0);
+    if (delta > 0) {
+        planDiffBadge.hidden = false;
+        planDiffBadge.textContent = String(delta);
+    } else {
+        planDiffBadge.hidden = true;
+    }
+}
+
+if (planViewToggle) {
+    planViewToggle.addEventListener('click', (e) => {
+        const btn = e.target.closest('.plan-view-btn');
+        if (!btn) return;
+        const next = btn.dataset.view;
+        if (!next || next === state.planView) return;
+        state.planView = next;
+        syncPlanViewToggle();
+        if (state.latestPlan) renderPlan(state.latestPlan);
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -699,11 +794,22 @@ function handleEvent(type, data) {
         }
 
         case 'plan-final': {
-            console.log('[plan-final] received', { planLen: (data.plan || '').length, changeSummaryLen: (data.changeSummary || '').length, bufferLen: turn.aggregatorBuffer?.length });
+            console.log('[plan-final] received', { planLen: (data.plan || '').length, changeSummaryLen: (data.changeSummary || '').length, bufferLen: turn.aggregatorBuffer?.length, diffKind: data.diff?.kind });
             // Prefer the server's finalized plan; fall back to the buffered Aggregator
             // output if the plan field is empty (e.g. Aggregator output started with the
             // "Changes This Turn" heading and SplitPlanAndChanges produced an empty plan).
             const planText = (data.plan && data.plan.trim()) || turn.aggregatorBuffer || '';
+            // Server attaches the diff computed against the plan at turn start. Default
+            // view: Diff for subset routes (Replan/Rebudget/Reaudit) since the delta is
+            // the point of those turns, Full otherwise.
+            state.latestDiff = data.diff || null;
+            if (state.latestDiff && state.latestDiff.kind === 'changed'
+                && ['replan', 'rebudget', 'reaudit'].includes(turn.route)) {
+                state.planView = 'diff';
+            } else {
+                state.planView = 'full';
+            }
+            syncPlanViewToggle();
             if (planText) renderPlan(planText);
             setStatus(bubble, 'Plan updated');
             // If Aggregator emitted a "Changes This Turn" section, show it in bubble body.

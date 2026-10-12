@@ -400,6 +400,88 @@ select#provider-select {
     border-left: 3px solid var(--primary);
 }
 
+/* Plan Full/Diff toggle. Lives in the plan header between the title and meta label. */
+.plan-view-toggle {
+    display: inline-flex;
+    gap: 0;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    overflow: hidden;
+    margin: 0 0.75rem;
+}
+.plan-view-toggle[hidden] { display: none; }
+.plan-view-btn {
+    background: transparent;
+    border: 0;
+    color: var(--text-muted);
+    font-size: 0.75rem;
+    padding: 0.25rem 0.65rem;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+}
+.plan-view-btn:not(:first-child) { border-left: 1px solid var(--border); }
+.plan-view-btn.active {
+    background: var(--primary);
+    color: #fff;
+}
+.plan-view-btn:hover:not(.active) {
+    background: var(--surface-hover, rgba(0,0,0,0.04));
+    color: var(--text);
+}
+.plan-diff-badge {
+    font-size: 0.65rem;
+    background: rgba(255,255,255,0.25);
+    padding: 0.05rem 0.35rem;
+    border-radius: 2px;
+}
+.plan-view-btn:not(.active) .plan-diff-badge {
+    background: var(--border);
+    color: var(--text);
+}
+
+/* Diff view — line-level op styling. Context lines render with normal markdown body
+   styling, which is handled by the inner .markdown-body in Full view. Diff view uses
+   a monospace table-ish layout so the +/-/~ gutter stays aligned regardless of markdown
+   list indentation. */
+.plan-diff {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+.plan-diff-line {
+    display: flex;
+    gap: 0.5rem;
+    padding: 0 0.25rem;
+    border-left: 3px solid transparent;
+}
+.plan-diff-line .gutter {
+    flex: 0 0 1rem;
+    color: var(--text-faint);
+    text-align: center;
+    user-select: none;
+}
+.plan-diff-line .content { flex: 1 1 auto; }
+.plan-diff-line.op-added    { background: rgba(46, 160, 67, 0.14); border-left-color: #2ea043; }
+.plan-diff-line.op-removed  { background: rgba(248, 81, 73, 0.14); border-left-color: #f85149; }
+.plan-diff-line.op-modified { background: rgba(201, 142, 9, 0.14); border-left-color: #c98e09; }
+.plan-diff-line.op-added    .gutter { color: #2ea043; }
+.plan-diff-line.op-removed  .gutter { color: #f85149; }
+.plan-diff-line.op-modified .gutter { color: #c98e09; }
+
+/* Word-level styling inside Modified lines */
+.plan-diff-word.op-added    { background: rgba(46, 160, 67, 0.30); border-radius: 2px; padding: 0 2px; }
+.plan-diff-word.op-removed  { background: rgba(248, 81, 73, 0.30); border-radius: 2px; padding: 0 2px; text-decoration: line-through; }
+.plan-diff-empty {
+    color: var(--text-faint);
+    font-size: 0.85rem;
+    text-align: center;
+    padding: 2.5rem 1rem;
+}
+
 /* Markdown */
 .markdown-body h1 { font-size: 1.4rem; margin: 1rem 0 0.4rem; padding-bottom: 0.25rem; border-bottom: 2px solid var(--border); }
 .markdown-body h2 { font-size: 1.15rem; margin: 0.85rem 0 0.35rem; color: var(--primary-dark); }

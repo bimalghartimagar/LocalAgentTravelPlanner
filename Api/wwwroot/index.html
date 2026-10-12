@@ -87,6 +87,14 @@
             <section class="plan-pane">
                 <div class="plan-header">
                     <strong>Latest plan</strong>
+                    <!-- Plan/Diff toggle. Hidden until a plan-final event lands AND a diff is available. -->
+                    <div class="plan-view-toggle" id="plan-view-toggle" hidden>
+                        <button type="button" class="plan-view-btn active" data-view="full">Full</button>
+                        <button type="button" class="plan-view-btn" data-view="diff">
+                            Diff
+                            <span class="plan-diff-badge" id="plan-diff-badge" hidden></span>
+                        </button>
+                    </div>
                     <span class="plan-meta" id="plan-meta"></span>
                 </div>
                 <div class="plan-scroll" id="plan-scroll">
