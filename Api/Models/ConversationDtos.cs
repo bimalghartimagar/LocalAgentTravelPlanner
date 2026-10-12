@@ -236,4 +236,10 @@ public class ConversationInitEventData
     public required string Provider { get; init; }
     public required string Model { get; init; }
     public required string ConversationId { get; init; }
+    /// <summary>
+    /// Server-assigned id for the turn. The client stashes it alongside the last
+    /// delivered event id so a page reload can resume the stream by passing
+    /// <c>?turnId={id}&amp;lastEventId={n}</c> back to the same endpoint.
+    /// </summary>
+    public required string TurnId { get; init; }
 }

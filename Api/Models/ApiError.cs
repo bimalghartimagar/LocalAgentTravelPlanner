@@ -46,6 +46,7 @@ public static class ErrorCodes
     public const string ConversationBusy      = "conversation.busy";
     public const string PendingDecisionOpen   = "conversation.pending_decision_open";
     public const string PendingDecisionMissing = "conversation.pending_decision_missing";
+    public const string TurnNotResumable      = "conversation.turn_not_resumable";
 
     // Upstream / infra
     public const string LlmProviderUnreachable = "upstream.llm_unreachable";

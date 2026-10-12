@@ -90,6 +90,11 @@ try
     // and from GET /turns/{n}/diff for history-view toggles.
     builder.Services.AddSingleton<IPlanDiffService, PlanDiffService>();
 
+    // Turn broker — hosts the detached per-turn pipeline + ring-buffer that SSE
+    // reconnects subscribe to. Singleton because its state is the authoritative
+    // "is there an active turn on this conversation" index.
+    builder.Services.AddSingleton<ITurnBroker, TurnBroker>();
+
     // OpenTelemetry tracing. Emits spans for AspNetCore requests, outbound HttpClient
     // calls (LLM providers + tool APIs), and the core service's own conversation.turn /
     // conversation.aggregator_phase activities. Ships via OTLP when

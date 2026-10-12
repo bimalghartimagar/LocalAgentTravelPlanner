@@ -42,12 +42,7 @@ public class ConversationsController : ControllerBase
     private readonly ResearchTools _researchTools;
     private readonly TravelTools _travelTools;
     private readonly IPlanDiffService _planDiff;
-
-    // Captured at the start of a streaming endpoint and read on PlanFinal emission so
-    // the diff attached to the event is "plan at turn start" vs "plan after Aggregator",
-    // not "plan after Aggregator" vs itself. Scoped per-request because controllers are
-    // transient; one streaming method call owns one value.
-    private string? _planBeforeTurn;
+    private readonly ITurnBroker _broker;
 
     public ConversationsController(
         ILogger<ConversationsController> logger,
@@ -56,7 +51,8 @@ public class ConversationsController : ControllerBase
         IConversationLock locks,
         ResearchTools researchTools,
         TravelTools travelTools,
-        IPlanDiffService planDiff)
+        IPlanDiffService planDiff,
+        ITurnBroker broker)
     {
         _logger = logger;
         _serviceLogger = serviceLogger;
@@ -65,6 +61,7 @@ public class ConversationsController : ControllerBase
         _researchTools = researchTools;
         _travelTools = travelTools;
         _planDiff = planDiff;
+        _broker = broker;
     }
 
     [HttpPost]
@@ -320,11 +317,22 @@ public class ConversationsController : ControllerBase
         string id,
         [FromQuery] string? message,
         [FromQuery] string? provider,
+        [FromQuery] string? turnId,
+        [FromQuery] long? lastEventId,
         CancellationToken cancellationToken)
     {
         Response.Headers.Append("Cache-Control", "no-cache");
         Response.Headers.Append("Connection", "keep-alive");
         Response.ContentType = "text/event-stream";
+
+        // Resume path — client already knows a turnId from a prior init event. Skip
+        // validation, lock, pending-decision gate: those were enforced when the turn
+        // originally started. Just subscribe from the client's last-known event id.
+        if (!string.IsNullOrEmpty(turnId))
+        {
+            await ResumeStreamAsync(id, turnId, lastEventId ?? 0, cancellationToken);
+            return;
+        }
 
         // Query-param validation — [FromQuery] doesn't run model validation
         if (string.IsNullOrWhiteSpace(message) || message.Length < 10)
@@ -359,80 +367,109 @@ public class ConversationsController : ControllerBase
             return;
         }
 
-        await using var _lock = lockHandle;
-
-        var conv = await _store.GetAsync(id, cancellationToken);
-        if (conv == null)
-        {
-            Response.StatusCode = StatusCodes.Status404NotFound;
-            await SendSseEvent("error", new { agent = "system", status = "error", content = "Conversation not found." });
-            return;
-        }
-
-        // Same gate as POST: block until pending decision is resolved.
-        if (conv.PendingDecision != null)
-        {
-            Response.StatusCode = StatusCodes.Status409Conflict;
-            Response.ContentType = "application/json";
-            var payload = JsonSerializer.Serialize(ApiError.From(
-                ErrorCodes.PendingDecisionOpen,
-                "This conversation has a pending decision. Approve, reject, or cancel it before sending a new message.",
-                new Dictionary<string, object?>
-                {
-                    ["pendingDecision"] = PendingDecisionDto.From(conv.PendingDecision)
-                }),
-                SseJsonOptions);
-            await Response.WriteAsync(payload, cancellationToken);
-            return;
-        }
-
+        // From here lock ownership is in flight: if we fail before handing it to the
+        // broker we must dispose it ourselves; after broker.Start takes it the broker
+        // disposes on runner completion.
+        var lockOwned = true;
         try
         {
-            var (chatClient, providerUsed, model) = ChatClientFactory.CreateWithAutoDetect(provider);
-            var service = BuildService(chatClient, providerUsed.ToString(), model);
-
-            await SendSseEvent("init", new ConversationInitEventData
+            var conv = await _store.GetAsync(id, cancellationToken);
+            if (conv == null)
             {
-                Provider = providerUsed.ToString(),
-                Model = model,
-                ConversationId = conv.Id
-            });
+                Response.StatusCode = StatusCodes.Status404NotFound;
+                await SendSseEvent("error", new { agent = "system", status = "error", content = "Conversation not found." });
+                return;
+            }
 
-            // Capture the plan at turn start so the diff attached to plan-final reflects
-            // "what the user had" vs "what they got", not an identity diff with itself.
-            _planBeforeTurn = conv.LatestPlan;
-
-            await RunWithKeepAliveAsync(async () =>
+            // Same gate as POST: block until pending decision is resolved.
+            if (conv.PendingDecision != null)
             {
-                await foreach (var progress in service.ContinueConversationStreamingAsync(conv, message, cancellationToken))
+                Response.StatusCode = StatusCodes.Status409Conflict;
+                Response.ContentType = "application/json";
+                var payload = JsonSerializer.Serialize(ApiError.From(
+                    ErrorCodes.PendingDecisionOpen,
+                    "This conversation has a pending decision. Approve, reject, or cancel it before sending a new message.",
+                    new Dictionary<string, object?>
+                    {
+                        ["pendingDecision"] = PendingDecisionDto.From(conv.PendingDecision)
+                    }),
+                    SseJsonOptions);
+                await Response.WriteAsync(payload, cancellationToken);
+                return;
+            }
+
+            IChatClient chatClient;
+            string providerName, model;
+            try
+            {
+                (chatClient, var pe, model) = ChatClientFactory.CreateWithAutoDetect(provider);
+                providerName = pe.ToString();
+            }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("ANTHROPIC_API_KEY"))
+            {
+                _logger.LogWarning("Anthropic API key not configured: {Message}", ex.Message);
+                Response.StatusCode = StatusCodes.Status400BadRequest;
+                await SendSseEvent("error", new { agent = "system", status = "error", content = "Anthropic API key not configured." });
+                return;
+            }
+
+            var newTurnId = Guid.NewGuid().ToString("N");
+            var planBefore = conv.LatestPlan;
+
+            // Hand the lock to the broker — pipeline continues in background past
+            // this request's end, lock stays held until the pipeline fully commits.
+            var buffer = _broker.Start(id, newTurnId, lockHandle, async buf =>
+            {
+                var initPayload = JsonSerializer.Serialize(new ConversationInitEventData
                 {
-                    await EmitProgressAsync(progress);
+                    Provider = providerName,
+                    Model = model,
+                    ConversationId = conv.Id,
+                    TurnId = newTurnId
+                }, SseJsonOptions);
+                await buf.AppendAsync("init", initPayload, buf.Cancellation.Token);
+
+                var service = BuildService(chatClient, providerName, model);
+                try
+                {
+                    await foreach (var progress in service.ContinueConversationStreamingAsync(conv, message, buf.Cancellation.Token))
+                    {
+                        await EmitProgressToBufferAsync(buf, progress, planBefore);
+                    }
+                    await _store.UpdateAsync(conv, buf.Cancellation.Token);
+                    var completePayload = JsonSerializer.Serialize(new TravelPlanProgressEvent
+                    {
+                        Agent = "system",
+                        Status = "completed",
+                        ProgressPercent = 100
+                    }, SseJsonOptions);
+                    await buf.AppendAsync("complete", completePayload, buf.Cancellation.Token);
                 }
-            }, cancellationToken);
-
-            // Commit conversation state (history + latestPlan) — service already mutated conv
-            await _store.UpdateAsync(conv, cancellationToken);
-
-            await SendSseEvent("complete", new TravelPlanProgressEvent
-            {
-                Agent = "system",
-                Status = "completed",
-                ProgressPercent = 100
+                catch (OperationCanceledException)
+                {
+                    _logger.LogInformation("Conversation stream cancelled for {ConversationId}", conv.Id);
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Conversation stream error for {ConversationId}", conv.Id);
+                    var errPayload = JsonSerializer.Serialize(new TravelPlanProgressEvent
+                    {
+                        Agent = "system",
+                        Status = "error",
+                        Content = ex.Message
+                    }, SseJsonOptions);
+                    await buf.AppendAsync("error", errPayload, CancellationToken.None);
+                    throw;
+                }
             });
+            lockOwned = false;
+
+            await StreamToResponseAsync(buffer, 0, cancellationToken);
         }
-        catch (OperationCanceledException)
+        finally
         {
-            _logger.LogInformation("Conversation stream cancelled for {ConversationId}", conv.Id);
-        }
-        catch (InvalidOperationException ex) when (ex.Message.Contains("ANTHROPIC_API_KEY"))
-        {
-            _logger.LogWarning("Anthropic API key not configured: {Message}", ex.Message);
-            await SendSseEvent("error", new { agent = "system", status = "error", content = "Anthropic API key not configured." });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Conversation stream error for {ConversationId}", conv.Id);
-            await SendSseEvent("error", new { agent = "system", status = "error", content = ex.Message });
+            if (lockOwned) await lockHandle.DisposeAsync();
         }
     }
 
@@ -450,11 +487,19 @@ public class ConversationsController : ControllerBase
         [FromQuery] string? feedback,
         [FromQuery] bool replan,
         [FromQuery] string? provider,
+        [FromQuery] string? turnId,
+        [FromQuery] long? lastEventId,
         CancellationToken cancellationToken)
     {
         Response.Headers.Append("Cache-Control", "no-cache");
         Response.Headers.Append("Connection", "keep-alive");
         Response.ContentType = "text/event-stream";
+
+        if (!string.IsNullOrEmpty(turnId))
+        {
+            await ResumeStreamAsync(id, turnId, lastEventId ?? 0, cancellationToken);
+            return;
+        }
 
         if (!string.IsNullOrEmpty(feedback) && feedback.Length > 2000)
         {
@@ -480,154 +525,264 @@ public class ConversationsController : ControllerBase
             return;
         }
 
-        await using var _lock = lockHandle;
-
-        var conv = await _store.GetAsync(id, cancellationToken);
-        if (conv == null)
-        {
-            Response.StatusCode = StatusCodes.Status404NotFound;
-            await SendSseEvent("error", new { agent = "system", status = "error", content = "Conversation not found." });
-            return;
-        }
-
-        if (conv.PendingDecision == null)
-        {
-            Response.StatusCode = StatusCodes.Status400BadRequest;
-            await SendSseEvent("error", new { agent = "system", status = "error", content = "No pending decision to resolve." });
-            return;
-        }
-
+        var lockOwned = true;
         try
         {
-            var (chatClient, providerUsed, model) = ChatClientFactory.CreateWithAutoDetect(provider);
-            var service = BuildService(chatClient, providerUsed.ToString(), model);
-
-            await SendSseEvent("init", new ConversationInitEventData
+            var conv = await _store.GetAsync(id, cancellationToken);
+            if (conv == null)
             {
-                Provider = providerUsed.ToString(),
-                Model = model,
-                ConversationId = conv.Id
-            });
+                Response.StatusCode = StatusCodes.Status404NotFound;
+                await SendSseEvent("error", new { agent = "system", status = "error", content = "Conversation not found." });
+                return;
+            }
 
-            // Capture plan at turn start for the diff attached to plan-final. On an
-            // approve path this is the plan prior to Aggregator producing a new version;
-            // on reject-and-replan it is the plan prior to the synthetic chained turn.
-            _planBeforeTurn = conv.LatestPlan;
-
-            await RunWithKeepAliveAsync(async () =>
+            if (conv.PendingDecision == null)
             {
-                await foreach (var progress in service.ResolveDecisionStreamingAsync(
-                    conv, approve, feedback, replan, cancellationToken))
+                Response.StatusCode = StatusCodes.Status400BadRequest;
+                await SendSseEvent("error", new { agent = "system", status = "error", content = "No pending decision to resolve." });
+                return;
+            }
+
+            IChatClient chatClient;
+            string providerName, model;
+            try
+            {
+                (chatClient, var pe, model) = ChatClientFactory.CreateWithAutoDetect(provider);
+                providerName = pe.ToString();
+            }
+            catch (InvalidOperationException ex)
+            {
+                _logger.LogWarning(ex, "Decision resolution failed for {ConversationId}", conv.Id);
+                Response.StatusCode = StatusCodes.Status400BadRequest;
+                await SendSseEvent("error", new { agent = "system", status = "error", content = ex.Message });
+                return;
+            }
+
+            var newTurnId = Guid.NewGuid().ToString("N");
+            var planBefore = conv.LatestPlan;
+
+            var buffer = _broker.Start(id, newTurnId, lockHandle, async buf =>
+            {
+                var initPayload = JsonSerializer.Serialize(new ConversationInitEventData
                 {
-                    await EmitProgressAsync(progress);
+                    Provider = providerName,
+                    Model = model,
+                    ConversationId = conv.Id,
+                    TurnId = newTurnId
+                }, SseJsonOptions);
+                await buf.AppendAsync("init", initPayload, buf.Cancellation.Token);
+
+                var service = BuildService(chatClient, providerName, model);
+                try
+                {
+                    await foreach (var progress in service.ResolveDecisionStreamingAsync(
+                        conv, approve, feedback, replan, buf.Cancellation.Token))
+                    {
+                        await EmitProgressToBufferAsync(buf, progress, planBefore);
+                    }
+                    await _store.UpdateAsync(conv, buf.Cancellation.Token);
+                    var completePayload = JsonSerializer.Serialize(new TravelPlanProgressEvent
+                    {
+                        Agent = "system",
+                        Status = "completed",
+                        ProgressPercent = 100
+                    }, SseJsonOptions);
+                    await buf.AppendAsync("complete", completePayload, buf.Cancellation.Token);
                 }
-            }, cancellationToken);
-
-            await _store.UpdateAsync(conv, cancellationToken);
-
-            await SendSseEvent("complete", new TravelPlanProgressEvent
-            {
-                Agent = "system",
-                Status = "completed",
-                ProgressPercent = 100
+                catch (OperationCanceledException)
+                {
+                    _logger.LogInformation("Decision stream cancelled for {ConversationId}", conv.Id);
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Decision stream error for {ConversationId}", conv.Id);
+                    var errPayload = JsonSerializer.Serialize(new TravelPlanProgressEvent
+                    {
+                        Agent = "system",
+                        Status = "error",
+                        Content = ex.Message
+                    }, SseJsonOptions);
+                    await buf.AppendAsync("error", errPayload, CancellationToken.None);
+                    throw;
+                }
             });
+            lockOwned = false;
+
+            await StreamToResponseAsync(buffer, 0, cancellationToken);
         }
-        catch (OperationCanceledException)
+        finally
         {
-            _logger.LogInformation("Decision stream cancelled for {ConversationId}", conv.Id);
-        }
-        catch (InvalidOperationException ex)
-        {
-            _logger.LogWarning(ex, "Decision resolution failed for {ConversationId}", conv.Id);
-            await SendSseEvent("error", new { agent = "system", status = "error", content = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Decision stream error for {ConversationId}", conv.Id);
-            await SendSseEvent("error", new { agent = "system", status = "error", content = ex.Message });
+            if (lockOwned) await lockHandle.DisposeAsync();
         }
     }
 
     /// <summary>
-    /// Fanout helper — the streaming message and streaming decision endpoints emit the same
-    /// per-agent events. Extracted so both call sites stay in lockstep on event shapes.
+    /// Cancels the active turn on this conversation. Idempotent — returns 204 whether
+    /// a turn was cancelled or there was nothing to cancel. The pipeline sees cancellation
+    /// mid-flight, rolls back any un-persisted mutation, and the broker's finally block
+    /// releases the conversation lock so a new turn can start.
     /// </summary>
-    private async Task EmitProgressAsync(TravelPlanProgress progress)
+    [HttpDelete("{id}/active-turn")]
+    public IActionResult CancelActiveTurn(string id)
     {
+        _broker.Cancel(id);
+        return NoContent();
+    }
+
+    /// <summary>
+    /// Shared resume path for both message + decision streams. Looks up the turn via
+    /// the broker (active or in the retention window) and subscribes from the client's
+    /// last-known id. Returns:
+    ///   410 Gone — turn id unknown / aged out of retention. Client must give up and
+    ///              let the user start fresh; the committed conversation state is
+    ///              authoritative at that point.
+    ///   200     — SSE stream, replaying buffered events after <paramref name="afterEventId"/>
+    ///              then yielding live events until the turn finishes.
+    /// </summary>
+    private async Task ResumeStreamAsync(string conversationId, string turnId, long afterEventId, CancellationToken ct)
+    {
+        var buffer = _broker.Find(conversationId, turnId);
+        if (buffer == null)
+        {
+            Response.StatusCode = StatusCodes.Status410Gone;
+            Response.ContentType = "application/json";
+            var payload = JsonSerializer.Serialize(ApiError.From(
+                ErrorCodes.TurnNotResumable,
+                "That turn is no longer available for replay. Reload to see the committed state."),
+                SseJsonOptions);
+            await Response.WriteAsync(payload, ct);
+            return;
+        }
+        await StreamToResponseAsync(buffer, afterEventId, ct);
+    }
+
+    /// <summary>
+    /// Core subscriber loop. Pulls envelopes off the buffer and writes them with their
+    /// authoritative <see cref="SseEnvelope.Id"/> as the SSE <c>id:</c> field — the
+    /// value the client echoes back as <c>lastEventId</c> on resume.
+    ///
+    /// Does NOT cancel the pipeline on <paramref name="requestCt"/>: the token only
+    /// affects THIS subscriber's unwind. The pipeline keeps running under the
+    /// broker-owned cancellation token so another reconnect can pick up where this
+    /// one dropped.
+    /// </summary>
+    private async Task StreamToResponseAsync(TurnBuffer buffer, long afterEventId, CancellationToken requestCt)
+    {
+        await RunWithKeepAliveAsync(async () =>
+        {
+            try
+            {
+                await foreach (var env in buffer.SubscribeAsync(afterEventId, requestCt))
+                {
+                    await WriteEnvelopeAsync(env);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Subscriber disconnect — expected on page unload / navigation.
+            }
+        }, requestCt);
+    }
+
+    private async Task WriteEnvelopeAsync(SseEnvelope env)
+    {
+        await _writeLock.WaitAsync();
+        try
+        {
+            await Response.WriteAsync($"id: {env.Id}\n");
+            await Response.WriteAsync($"event: {env.Event}\n");
+            await Response.WriteAsync($"data: {env.Payload}\n\n");
+            await Response.Body.FlushAsync();
+        }
+        finally { _writeLock.Release(); }
+    }
+
+    /// <summary>
+    /// Fanout helper — maps a MAF-side <see cref="TravelPlanProgress"/> to a serialized
+    /// SSE envelope and appends it to the turn buffer. The broker fans it out to every
+    /// subscriber (plus the ring buffer for late-reconnect replay).
+    /// </summary>
+    private async Task EmitProgressToBufferAsync(TurnBuffer buffer, TravelPlanProgress progress, string? planBefore)
+    {
+        var ct = buffer.Cancellation.Token;
         switch (progress.Status)
         {
             case ProgressStatus.Routed when progress.Route is { } route:
-                await SendSseEvent("route", new RouteEventData
+                await AppendAsync(buffer, "route", new RouteEventData
                 {
                     Route = route.ToString().ToLowerInvariant(),
                     AgentsToRun = TravelPlannerService.AgentNamesFor(route).Select(n => n.ToLowerInvariant()).ToList()
-                });
+                }, ct);
                 break;
 
             case ProgressStatus.Starting:
-                await SendSseEvent("agent-start", new TravelPlanProgressEvent
+                await AppendAsync(buffer, "agent-start", new TravelPlanProgressEvent
                 {
                     Agent = progress.CurrentAgent.ToLowerInvariant(),
                     Status = "started",
                     ProgressPercent = progress.ProgressPercent
-                });
+                }, ct);
                 break;
 
             case ProgressStatus.Processing:
-                await SendSseEvent("content", new TravelPlanProgressEvent
+                await AppendAsync(buffer, "content", new TravelPlanProgressEvent
                 {
                     Agent = progress.CurrentAgent.ToLowerInvariant(),
                     Status = "processing",
                     Content = progress.PartialOutput,
                     ProgressPercent = progress.ProgressPercent
-                });
+                }, ct);
                 break;
 
             case ProgressStatus.Completed when progress.CurrentAgent != "Complete":
-                await SendSseEvent("agent-complete", new TravelPlanProgressEvent
+                await AppendAsync(buffer, "agent-complete", new TravelPlanProgressEvent
                 {
                     Agent = progress.CurrentAgent.ToLowerInvariant(),
                     Status = "completed",
                     ProgressPercent = progress.ProgressPercent
-                });
+                }, ct);
                 break;
 
             case ProgressStatus.Error:
-                await SendSseEvent("error", new TravelPlanProgressEvent
+                await AppendAsync(buffer, "error", new TravelPlanProgressEvent
                 {
                     Agent = progress.CurrentAgent.ToLowerInvariant(),
                     Status = "error",
                     Content = progress.PartialOutput,
                     ProgressPercent = progress.ProgressPercent
-                });
+                }, ct);
                 break;
 
             case ProgressStatus.PlanFinal:
                 var currentPlan = progress.PartialOutput ?? string.Empty;
-                // Diff is computed inside the SSE emission so the client gets both the
-                // current plan and the delta in one event. One-shot cost vs a round trip
-                // from every browser that wants to render diff view by default.
-                var diff = _planDiff.Compute(_planBeforeTurn, currentPlan);
-                await SendSseEvent("plan-final", new PlanFinalEventData
+                var diff = _planDiff.Compute(planBefore, currentPlan);
+                await AppendAsync(buffer, "plan-final", new PlanFinalEventData
                 {
                     Plan = currentPlan,
                     ChangeSummary = progress.ChangeSummary,
                     Diff = PlanDiffDto.From(diff)
-                });
+                }, ct);
                 break;
 
             case ProgressStatus.Clarified:
-                await SendSseEvent("clarified", new { reply = progress.PartialOutput ?? string.Empty });
+                await AppendAsync(buffer, "clarified", new { reply = progress.PartialOutput ?? string.Empty }, ct);
                 break;
 
             case ProgressStatus.ApprovalRequired when progress.PendingDecision is { } pd:
-                await SendSseEvent("approval-required", PendingDecisionDto.From(pd));
+                await AppendAsync(buffer, "approval-required", PendingDecisionDto.From(pd), ct);
                 break;
 
             case ProgressStatus.Completed:
-                // Terminal event — the caller sends its own "complete" wrapper.
+                // Terminal event — the caller appends its own "complete" wrapper.
                 break;
         }
+    }
+
+    private static Task AppendAsync<T>(TurnBuffer buffer, string eventType, T payload, CancellationToken ct)
+    {
+        var json = JsonSerializer.Serialize(payload, SseJsonOptions);
+        return buffer.AppendAsync(eventType, json, ct);
     }
 
     private TravelPlannerService BuildService(IChatClient chatClient, string? providerName = null, string? modelName = null)
