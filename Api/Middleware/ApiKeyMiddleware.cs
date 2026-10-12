@@ -1,3 +1,6 @@
+using System.Text.Json;
+using LocalAgentTravelPlanner.Api.Models;
+
 namespace LocalAgentTravelPlanner.Api.Middleware;
 
 /// <summary>
@@ -14,6 +17,10 @@ namespace LocalAgentTravelPlanner.Api.Middleware;
 public class ApiKeyMiddleware
 {
     private const string ApiKeyHeader = "X-Api-Key";
+
+    // Frontend reads camelCase (code, error, extras). Matches ConversationsController.
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
     private readonly RequestDelegate _next;
     private readonly ILogger<ApiKeyMiddleware> _logger;
     private readonly string _apiKey;
@@ -75,7 +82,10 @@ public class ApiKeyMiddleware
             _logger.LogWarning("Rejected request to {Path} — invalid or missing API key", path);
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;
             context.Response.ContentType = "application/json";
-            await context.Response.WriteAsync("""{"error":"Invalid or missing API key"}""");
+            var payload = ApiError.From(
+                ErrorCodes.ApiKeyMissing,
+                "Invalid or missing API key.");
+            await context.Response.WriteAsync(JsonSerializer.Serialize(payload, JsonOptions));
             return;
         }
 
