@@ -146,6 +146,88 @@ public class PlanFinalEventData
     public required string Plan { get; init; }
     /// <summary>Optional "what changed" bullet list for subset-route follow-up turns.</summary>
     public string? ChangeSummary { get; init; }
+    /// <summary>
+    /// Line-level diff vs the plan at turn start. Non-null for every PlanFinal event;
+    /// its <c>Kind</c> tells the client whether the current plan is a fresh addition
+    /// (first plan-changing turn), a Reaudit that approved without edits, or a true
+    /// change. Lets the client switch into Diff view without a follow-up round trip.
+    /// </summary>
+    public PlanDiffDto? Diff { get; init; }
+}
+
+/// <summary>
+/// Wire-format of <see cref="LocalAgentTravelPlanner.Services.Conversations.PlanDiff"/>.
+/// Flattened for straightforward JSON ergonomics on the frontend.
+/// </summary>
+public class PlanDiffDto
+{
+    /// <summary>"no_previous_plan" | "no_change" | "changed".</summary>
+    public required string Kind { get; init; }
+    public required IReadOnlyList<PlanDiffLineDto> Lines { get; init; }
+    public required string Unified { get; init; }
+    public required PlanDiffStatsDto Stats { get; init; }
+
+    public static PlanDiffDto From(LocalAgentTravelPlanner.Services.Conversations.PlanDiff diff)
+    {
+        return new PlanDiffDto
+        {
+            Kind = diff.Kind switch
+            {
+                LocalAgentTravelPlanner.Services.Conversations.PlanDiffKind.NoPreviousPlan => "no_previous_plan",
+                LocalAgentTravelPlanner.Services.Conversations.PlanDiffKind.NoChange => "no_change",
+                _ => "changed"
+            },
+            Lines = diff.Lines.Select(l => new PlanDiffLineDto
+            {
+                Op = OpToString(l.Op),
+                Text = l.Text,
+                Inline = l.InlineWords?.Select(w => new PlanDiffWordDto
+                {
+                    Op = OpToString(w.Op),
+                    Text = w.Text
+                }).ToList()
+            }).ToList(),
+            Unified = diff.Unified,
+            Stats = new PlanDiffStatsDto
+            {
+                Added = diff.Stats.Added,
+                Removed = diff.Stats.Removed,
+                Modified = diff.Stats.Modified,
+                Unchanged = diff.Stats.Unchanged
+            }
+        };
+    }
+
+    private static string OpToString(LocalAgentTravelPlanner.Services.Conversations.PlanDiffOp op) =>
+        op switch
+        {
+            LocalAgentTravelPlanner.Services.Conversations.PlanDiffOp.Added => "added",
+            LocalAgentTravelPlanner.Services.Conversations.PlanDiffOp.Removed => "removed",
+            LocalAgentTravelPlanner.Services.Conversations.PlanDiffOp.Modified => "modified",
+            _ => "context"
+        };
+}
+
+public class PlanDiffLineDto
+{
+    public required string Op { get; init; }
+    public required string Text { get; init; }
+    /// <summary>Non-null when <see cref="Op"/> == "modified"; carries the word-level sub-diff.</summary>
+    public IReadOnlyList<PlanDiffWordDto>? Inline { get; init; }
+}
+
+public class PlanDiffWordDto
+{
+    public required string Op { get; init; }
+    public required string Text { get; init; }
+}
+
+public class PlanDiffStatsDto
+{
+    public required int Added { get; init; }
+    public required int Removed { get; init; }
+    public required int Modified { get; init; }
+    public required int Unchanged { get; init; }
 }
 
 /// <summary>Payload for the <c>init</c> SSE event on the conversation endpoint.</summary>

@@ -86,6 +86,10 @@ try
     // Per-conversation lock so two simultaneous turns on the same conversation can't race.
     builder.Services.AddSingleton<IConversationLock, ConversationLockService>();
 
+    // Plan diff — stateless, thread-safe; singleton. Called on plan-final SSE emission
+    // and from GET /turns/{n}/diff for history-view toggles.
+    builder.Services.AddSingleton<IPlanDiffService, PlanDiffService>();
+
     // OpenTelemetry tracing. Emits spans for AspNetCore requests, outbound HttpClient
     // calls (LLM providers + tool APIs), and the core service's own conversation.turn /
     // conversation.aggregator_phase activities. Ships via OTLP when

@@ -41,6 +41,13 @@ public class ConversationsController : ControllerBase
     private readonly IConversationLock _locks;
     private readonly ResearchTools _researchTools;
     private readonly TravelTools _travelTools;
+    private readonly IPlanDiffService _planDiff;
+
+    // Captured at the start of a streaming endpoint and read on PlanFinal emission so
+    // the diff attached to the event is "plan at turn start" vs "plan after Aggregator",
+    // not "plan after Aggregator" vs itself. Scoped per-request because controllers are
+    // transient; one streaming method call owns one value.
+    private string? _planBeforeTurn;
 
     public ConversationsController(
         ILogger<ConversationsController> logger,
@@ -48,7 +55,8 @@ public class ConversationsController : ControllerBase
         IConversationStore store,
         IConversationLock locks,
         ResearchTools researchTools,
-        TravelTools travelTools)
+        TravelTools travelTools,
+        IPlanDiffService planDiff)
     {
         _logger = logger;
         _serviceLogger = serviceLogger;
@@ -56,6 +64,7 @@ public class ConversationsController : ControllerBase
         _locks = locks;
         _researchTools = researchTools;
         _travelTools = travelTools;
+        _planDiff = planDiff;
     }
 
     [HttpPost]
@@ -166,6 +175,66 @@ public class ConversationsController : ControllerBase
     [HttpDelete("{id}")]
     public async Task<IActionResult> Delete(string id, CancellationToken cancellationToken)
         => await _store.DeleteAsync(id, cancellationToken) ? NoContent() : NotFound();
+
+    /// <summary>
+    /// Returns the plan diff for turn <paramref name="turnIndex"/>: current plan at that
+    /// turn vs the plan state immediately before it. Used by the right-pane Full/Diff
+    /// toggle to render deltas for historical turns without replaying the stream.
+    ///
+    /// Response codes:
+    ///  404 — unknown conversation OR <paramref name="turnIndex"/> out of range.
+    ///  200 — <see cref="PlanDiffDto"/> payload; its <c>kind</c> field distinguishes
+    ///        "no_previous_plan" (first plan-changing turn), "no_change" (Clarify /
+    ///        OffTopic / Reaudit that approved as-is), and "changed".
+    /// </summary>
+    [HttpGet("{id}/turns/{turnIndex:int}/diff")]
+    public async Task<ActionResult<PlanDiffDto>> GetTurnDiff(
+        string id,
+        int turnIndex,
+        CancellationToken cancellationToken)
+    {
+        if (turnIndex < 0)
+            return BadRequest(ApiError.From(
+                ErrorCodes.ValidationMessageTooShort,
+                "turnIndex must be non-negative."));
+
+        var conv = await _store.GetAsync(id, cancellationToken);
+        if (conv == null) return NotFound();
+        if (turnIndex >= conv.Turns.Count) return NotFound();
+
+        var previous = ReconstructPlanAt(conv, turnIndex - 1);
+        var current = ReconstructPlanAt(conv, turnIndex);
+
+        var diff = _planDiff.Compute(previous, current);
+        return Ok(PlanDiffDto.From(diff));
+    }
+
+    /// <summary>
+    /// Rebuilds the state of <see cref="Conversation.LatestPlan"/> as of the end of
+    /// turn <paramref name="turnIndex"/>. Walks forward through turns, overwriting the
+    /// tracked plan whenever a plan-changing route (anything except Clarify / OffTopic)
+    /// emitted a new assistant message at <c>History[2*turn+1]</c>.
+    ///
+    /// A negative <paramref name="turnIndex"/> means "before any turn ran" and returns
+    /// <c>null</c> — this is what callers pass for the first turn's "previous" state.
+    /// </summary>
+    private static string? ReconstructPlanAt(Conversation conv, int turnIndex)
+    {
+        if (turnIndex < 0) return null;
+
+        string? plan = null;
+        for (int i = 0; i <= turnIndex && i < conv.Turns.Count; i++)
+        {
+            var route = conv.Turns[i].Route;
+            if (route == TurnRoute.Clarify || route == TurnRoute.OffTopic)
+                continue;
+
+            var assistantMsgIndex = 2 * i + 1;
+            if (assistantMsgIndex < conv.History.Count)
+                plan = conv.History[assistantMsgIndex].Text;
+        }
+        return plan;
+    }
 
     [HttpPost("{id}/messages")]
     [EnableRateLimiting("plan")]
@@ -329,6 +398,10 @@ public class ConversationsController : ControllerBase
                 ConversationId = conv.Id
             });
 
+            // Capture the plan at turn start so the diff attached to plan-final reflects
+            // "what the user had" vs "what they got", not an identity diff with itself.
+            _planBeforeTurn = conv.LatestPlan;
+
             await RunWithKeepAliveAsync(async () =>
             {
                 await foreach (var progress in service.ContinueConversationStreamingAsync(conv, message, cancellationToken))
@@ -436,6 +509,11 @@ public class ConversationsController : ControllerBase
                 ConversationId = conv.Id
             });
 
+            // Capture plan at turn start for the diff attached to plan-final. On an
+            // approve path this is the plan prior to Aggregator producing a new version;
+            // on reject-and-replan it is the plan prior to the synthetic chained turn.
+            _planBeforeTurn = conv.LatestPlan;
+
             await RunWithKeepAliveAsync(async () =>
             {
                 await foreach (var progress in service.ResolveDecisionStreamingAsync(
@@ -525,10 +603,16 @@ public class ConversationsController : ControllerBase
                 break;
 
             case ProgressStatus.PlanFinal:
+                var currentPlan = progress.PartialOutput ?? string.Empty;
+                // Diff is computed inside the SSE emission so the client gets both the
+                // current plan and the delta in one event. One-shot cost vs a round trip
+                // from every browser that wants to render diff view by default.
+                var diff = _planDiff.Compute(_planBeforeTurn, currentPlan);
                 await SendSseEvent("plan-final", new PlanFinalEventData
                 {
-                    Plan = progress.PartialOutput ?? string.Empty,
-                    ChangeSummary = progress.ChangeSummary
+                    Plan = currentPlan,
+                    ChangeSummary = progress.ChangeSummary,
+                    Diff = PlanDiffDto.From(diff)
                 });
                 break;
 
