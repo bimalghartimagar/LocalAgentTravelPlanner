@@ -49,8 +49,37 @@ const state = {
     currentTurn: null,   // { bubble, agentContent, currentAgent, route, aggregatorBuffer, planRenderTimer }
     requireApproval: false,      // Per-conversation setting; toggle drives it.
     pendingDecision: null,       // Set when the current conversation is paused mid-turn.
-    lastPendingDecision: null    // Snapshot kept during resolveDecision for error-path restore.
+    lastPendingDecision: null,   // Snapshot kept during resolveDecision for error-path restore.
+    activeTurnId: null,          // Server-assigned id for the in-flight turn; set on `init` event.
+    lastEventId: 0               // Monotonic id of the most recent delivered SSE envelope.
 };
+
+// Persistent (per browser tab) record of an in-flight stream. Lets a page reload
+// resume the stream via ?turnId=X&lastEventId=Y instead of re-dispatching the
+// pipeline and losing in-flight output.
+const ACTIVE_STREAM_KEY = 'activeStream';
+function markStreamActive(convId, turnId, kind) {
+    try { sessionStorage.setItem(ACTIVE_STREAM_KEY, JSON.stringify({ convId, turnId, kind, lastId: state.lastEventId })); }
+    catch { /* storage full / private mode */ }
+}
+function updateStreamProgress() {
+    try {
+        const raw = sessionStorage.getItem(ACTIVE_STREAM_KEY);
+        if (!raw) return;
+        const obj = JSON.parse(raw);
+        obj.lastId = state.lastEventId;
+        sessionStorage.setItem(ACTIVE_STREAM_KEY, JSON.stringify(obj));
+    } catch { /* ignore */ }
+}
+function clearActiveStream() {
+    state.activeTurnId = null;
+    state.lastEventId = 0;
+    try { sessionStorage.removeItem(ACTIVE_STREAM_KEY); } catch { /* ignore */ }
+}
+function readActiveStream() {
+    try { return JSON.parse(sessionStorage.getItem(ACTIVE_STREAM_KEY) || 'null'); }
+    catch { return null; }
+}
 
 // ─────────────────────────────────────────────────────────────────────────
 // DOM refs
@@ -87,6 +116,11 @@ async function bootstrap() {
     if (state.conversationId) {
         const ok = await loadConversation(state.conversationId);
         if (!ok) state.conversationId = null;
+        // If a turn was streaming when the tab was navigated/reloaded, the server
+        // kept the pipeline running — subscribe to replay buffered events then
+        // continue live. Runs after loadConversation so the static state is in
+        // place and the replay layers UX changes on top of it.
+        else await tryResumeActiveStream();
     }
     updateChatEmptyState();
 }
@@ -627,12 +661,135 @@ form.addEventListener('submit', async (e) => {
     await startTurn(message, providerSelect.value);
 });
 
-cancelBtn.addEventListener('click', () => {
+cancelBtn.addEventListener('click', async () => {
+    // Fire the server-side cancel FIRST so the pipeline sees the signal before the
+    // client disconnect. If we aborted the fetch first, the pipeline would keep
+    // running in the background until the next natural checkpoint.
+    const convId = state.conversationId;
+    if (convId) {
+        try {
+            await fetch(`/api/conversations/${convId}/active-turn`, {
+                method: 'DELETE',
+                headers: apiHeaders()
+            });
+        } catch { /* best-effort — user still wants the stream dropped */ }
+    }
     if (state.abortController) {
         state.abortController.abort();
         state.abortController = null;
     }
+    clearActiveStream();
 });
+
+// ─────────────────────────────────────────────────────────────────────────
+// SSE parse — shared between message + decision streams, and used by the
+// resume path. Picks up the server's monotonic `id:` field, keeps it in
+// state.lastEventId + sessionStorage so a reload can request
+// ?turnId=X&lastEventId=Y and the server replays only what was missed.
+// ─────────────────────────────────────────────────────────────────────────
+async function pumpSseFromResponse(res, kind) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    outer: while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+        let evtType = null, evtId = null;
+        for (const line of lines) {
+            if (line.startsWith('id: ')) {
+                const parsed = parseInt(line.slice(4).trim(), 10);
+                if (!isNaN(parsed)) evtId = parsed;
+            } else if (line.startsWith('event: ')) {
+                evtType = line.slice(7).trim();
+            } else if (line.startsWith('data: ') && evtType) {
+                try {
+                    const data = JSON.parse(line.slice(6));
+                    if (evtId !== null) {
+                        // Gap detection: a non-contiguous id means the ring buffer
+                        // evicted frames older than lastEventId. The client can't
+                        // reconstruct the UI from a mid-stream slice, so surface it.
+                        if (state.lastEventId > 0 && evtId > state.lastEventId + 1) {
+                            console.warn('[sse] gap in event ids', { prev: state.lastEventId, got: evtId });
+                        }
+                        state.lastEventId = evtId;
+                        updateStreamProgress();
+                    }
+                    if (evtType === 'init' && data.turnId) {
+                        state.activeTurnId = data.turnId;
+                        markStreamActive(state.conversationId, data.turnId, kind);
+                    }
+                    const keepGoing = handleEvent(evtType, data);
+                    if (evtType === 'complete') clearActiveStream();
+                    if (!keepGoing) return;
+                } catch { /* skip malformed JSON */ }
+                evtType = null; evtId = null;
+            } else if (line === '') { evtType = null; evtId = null; }
+        }
+    }
+}
+
+/// <summary>
+/// Reconnects to a turn that was streaming when the tab was navigated away.
+/// Called on bootstrap after the conversation state (history + latestPlan) has
+/// been hydrated — the stream replay then layers live-turn UX on top of the
+/// static state. Returns true if a resume was attempted (success or 410).
+/// </summary>
+async function tryResumeActiveStream() {
+    const stashed = readActiveStream();
+    if (!stashed) return false;
+    if (stashed.convId !== state.conversationId) {
+        clearActiveStream();
+        return false;
+    }
+    const path = stashed.kind === 'decision' ? 'decision/stream' : 'messages/stream';
+    const params = new URLSearchParams({ turnId: stashed.turnId, lastEventId: String(stashed.lastId || 0) });
+    state.abortController = new AbortController();
+    state.streaming = true;
+    submitBtn.style.display = 'none';
+    cancelBtn.style.display = 'inline-block';
+    requestInput.disabled = true;
+    providerSelect.disabled = true;
+
+    // Replace the model-side state the fresh stream expects — a replay has to
+    // flow into currentTurn like a new stream would. Rebuild a scaffold bubble.
+    appendUserBubble('(resuming…)');  // placeholder, replaced by replay content on first content event
+    const bubble = appendStreamingAssistantBubble();
+    state.currentTurn = {
+        bubble,
+        agentContent: { researcher: '', planner: '', accountant: '', auditor: '', aggregator: '' },
+        currentAgent: null, route: null, aggregatorBuffer: '',
+        planRenderTimer: null, bubbleBodyRenderTimer: null, detailsTabRenderTimer: null
+    };
+    setStatus(bubble, 'Resuming…');
+
+    try {
+        const res = await fetch(`/api/conversations/${state.conversationId}/${path}?${params}`, {
+            signal: state.abortController.signal,
+            headers: apiHeaders()
+        });
+        if (res.status === 410) {
+            clearActiveStream();
+            setStatus(bubble, 'Turn no longer available', 'error');
+            finalizeTurn({ cancelled: true });
+            return true;
+        }
+        if (!res.ok) {
+            clearActiveStream();
+            await handleApiErrorResponse(res);
+            finalizeTurn({ cancelled: true });
+            return true;
+        }
+        await pumpSseFromResponse(res, stashed.kind);
+        finalizeTurn({});
+    } catch (err) {
+        if (err.name !== 'AbortError') showError('Could not resume stream.');
+        finalizeTurn({ cancelled: true });
+    }
+    return true;
+}
 
 // ─────────────────────────────────────────────────────────────────────────
 // Per-turn streaming
@@ -687,34 +844,7 @@ async function startTurn(message, provider) {
             return;
         }
 
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        outer: while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-
-            const lines = buffer.split('\n');
-            buffer = lines.pop();
-
-            let evtType = null;
-            for (const line of lines) {
-                if (line.startsWith('event: ')) {
-                    evtType = line.slice(7).trim();
-                } else if (line.startsWith('data: ') && evtType) {
-                    try {
-                        const data = JSON.parse(line.slice(6));
-                        if (!handleEvent(evtType, data)) { break outer; }
-                    } catch { /* skip malformed JSON */ }
-                    evtType = null;
-                } else if (line === '') {
-                    evtType = null;
-                }
-            }
-        }
-
+        await pumpSseFromResponse(res, 'message');
         finalizeTurn({});
     } catch (err) {
         if (err.name === 'AbortError') {
@@ -907,6 +1037,10 @@ function finalizeTurn(opts) {
     state.currentTurn = null;
     state.streaming = false;
     state.abortController = null;
+    // Drop the sessionStorage record of an in-flight stream — the turn's events
+    // have been drained, either by normal completion or by cancellation. A reload
+    // from here should NOT try to resume.
+    clearActiveStream();
     submitBtn.style.display = 'inline-block';
     cancelBtn.style.display = 'none';
     requestInput.disabled = paused;
@@ -1263,27 +1397,7 @@ async function resolveDecision(bubble, decision) {
             return;
         }
 
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        outer: while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop();
-            let evtType = null;
-            for (const line of lines) {
-                if (line.startsWith('event: ')) evtType = line.slice(7).trim();
-                else if (line.startsWith('data: ') && evtType) {
-                    try {
-                        const data = JSON.parse(line.slice(6));
-                        if (!handleEvent(evtType, data)) break outer;
-                    } catch { /* skip malformed JSON */ }
-                    evtType = null;
-                } else if (line === '') evtType = null;
-            }
-        }
+        await pumpSseFromResponse(res, 'decision');
         finalizeTurn({});
     } catch (err) {
         if (err.name === 'AbortError') setStatus(bubble, 'Cancelled', 'error');
