@@ -25,6 +25,7 @@
   <ItemGroup>
     <PackageReference Include="Anthropic.SDK" Version="5.8.0" />
     <PackageReference Include="Dapper" Version="2.1.66" />
+    <PackageReference Include="DiffPlex" Version="1.7.2" />
     <PackageReference Include="Microsoft.Agents.AI" Version="1.0.0-preview.251219.1" />
     <PackageReference Include="Microsoft.Agents.AI.Abstractions" Version="1.0.0-preview.251219.1" />
     <PackageReference Include="Microsoft.Agents.AI.Workflows" Version="1.0.0-preview.251219.1" />
