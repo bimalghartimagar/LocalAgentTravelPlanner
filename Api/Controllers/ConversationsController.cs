@@ -43,6 +43,7 @@ public class ConversationsController : ControllerBase
     private readonly TravelTools _travelTools;
     private readonly IPlanDiffService _planDiff;
     private readonly ITurnBroker _broker;
+    private readonly IMetricsRecorder _metrics;
 
     public ConversationsController(
         ILogger<ConversationsController> logger,
@@ -52,7 +53,8 @@ public class ConversationsController : ControllerBase
         ResearchTools researchTools,
         TravelTools travelTools,
         IPlanDiffService planDiff,
-        ITurnBroker broker)
+        ITurnBroker broker,
+        IMetricsRecorder metrics)
     {
         _logger = logger;
         _serviceLogger = serviceLogger;
@@ -62,6 +64,7 @@ public class ConversationsController : ControllerBase
         _travelTools = travelTools;
         _planDiff = planDiff;
         _broker = broker;
+        _metrics = metrics;
     }
 
     [HttpPost]
@@ -792,7 +795,8 @@ public class ConversationsController : ControllerBase
         var router = ChatClientFactory.CreateRouterClientIfConfigured();
         return new TravelPlannerService(
             chatClient, _researchTools, _travelTools, _serviceLogger, providerName, modelName,
-            routerChatClient: router?.Client);
+            routerChatClient: router?.Client,
+            metrics: _metrics);
     }
 
     private async Task SendSseEvent<T>(string eventType, T data)

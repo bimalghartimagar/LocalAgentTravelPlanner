@@ -1,11 +1,13 @@
 using System.Threading.RateLimiting;
 using LocalAgentTravelPlanner.Api.Middleware;
+using LocalAgentTravelPlanner.Api.Services;
 using LocalAgentTravelPlanner.Services;
 using LocalAgentTravelPlanner.Services.Conversations;
 using LocalAgentTravelPlanner.Tools;
 using Microsoft.AspNetCore.HttpOverrides;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
+using Prometheus;
 using Serilog;
 
 // Bootstrap logger for startup errors (before DI is available)
@@ -95,6 +97,12 @@ try
     // "is there an active turn on this conversation" index.
     builder.Services.AddSingleton<ITurnBroker, TurnBroker>();
 
+    // Prometheus metrics — bind IMetricsRecorder so TravelPlannerService emits
+    // conversation_turns_total / conversation_turn_duration_seconds /
+    // conversation_tokens_total on every completed turn. Scrape target is
+    // /metrics (wired below, before UseMiddleware<ApiKeyMiddleware>).
+    builder.Services.AddSingleton<IMetricsRecorder, PrometheusMetricsRecorder>();
+
     // OpenTelemetry tracing. Emits spans for AspNetCore requests, outbound HttpClient
     // calls (LLM providers + tool APIs), and the core service's own conversation.turn /
     // conversation.aggregator_phase activities. Ships via OTLP when
@@ -112,9 +120,12 @@ try
             t.AddSource(Diagnostics.ActivitySourceName)
              .AddAspNetCoreInstrumentation(opts =>
              {
-                 // Skip health probes so traces don't get flooded by uptime checks.
+                 // Skip health probes AND /metrics scrapes so traces don't drown
+                 // in high-frequency ops traffic from Prometheus (default scrape
+                 // interval is 15s — one trace per scrape would dominate the view).
                  opts.Filter = ctx => !ctx.Request.Path.StartsWithSegments("/health")
-                                   && !ctx.Request.Path.StartsWithSegments("/api/travel/health");
+                                   && !ctx.Request.Path.StartsWithSegments("/api/travel/health")
+                                   && !ctx.Request.Path.StartsWithSegments("/metrics");
              })
              .AddHttpClientInstrumentation();
 
@@ -220,6 +231,24 @@ try
             checks
         };
         return allOk ? Results.Ok(payload) : Results.Json(payload, statusCode: StatusCodes.Status503ServiceUnavailable);
+    });
+
+    // Prometheus scrape endpoint — root path, no API key, no rate limit. Mapped
+    // BEFORE UseMiddleware<ApiKeyMiddleware> so scrapes land without an auth header.
+    // Operators point their Prometheus server at :8080/metrics (or :80/metrics via
+    // nginx — nginx config pass-through is standard proxy_pass with no custom logic).
+    // Default collectors are on (process + runtime); AddPrometheusCounters picks up
+    // the GC / thread-pool / exception counters that aren't on by default.
+    app.MapMetrics("/metrics");
+
+    // Record HTTP request metrics for every non-health, non-metrics route. Adds
+    // http_requests_received_total, http_request_duration_seconds, http_requests_in_progress.
+    app.UseHttpMetrics(opts =>
+    {
+        // Reduce label cardinality: route-template-based labels blow up with GUID path
+        // segments (/api/conversations/{id}/...). Rely on controller + action labels
+        // instead, which stay bounded.
+        opts.ReduceStatusCodeCardinality();
     });
 
     app.UseMiddleware<ApiKeyMiddleware>();
