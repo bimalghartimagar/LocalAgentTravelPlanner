@@ -45,6 +45,7 @@ namespace LocalAgentTravelPlanner.Services
         // Nullable — only present when the factory chain includes the token-counting middleware.
         // Tests that pass a raw IChatClient get null and skip token accounting.
         private readonly TokenCountingChatClient? _tokenCounter;
+        private readonly IMetricsRecorder _metrics;
         private readonly ChatClientAgent _researcher;
         private readonly ChatClientAgent _planner;
         private readonly ChatClientAgent _accountant;
@@ -69,7 +70,8 @@ namespace LocalAgentTravelPlanner.Services
             ILogger<TravelPlannerService>? logger = null,
             string? providerName = null,
             string? modelName = null,
-            IChatClient? routerChatClient = null)
+            IChatClient? routerChatClient = null,
+            IMetricsRecorder? metrics = null)
         {
             _chatClient = chatClient;
             // Optional cheaper client dedicated to route classification; if omitted, reuse main.
@@ -78,6 +80,7 @@ namespace LocalAgentTravelPlanner.Services
             _providerName = providerName;
             _modelName = modelName;
             _tokenCounter = chatClient.GetService(typeof(TokenCountingChatClient)) as TokenCountingChatClient;
+            _metrics = metrics ?? NoOpMetricsRecorder.Instance;
 
             // Initialize all agents using the factory pattern
             // Factories encapsulate agent configuration (prompts, tools)
@@ -1224,6 +1227,24 @@ namespace LocalAgentTravelPlanner.Services
                 routerUsage?.InputTokenCount,
                 routerUsage?.OutputTokenCount,
                 error);
+
+            // Mirror the completion into the metrics backend. Keep the label set
+            // low-cardinality so Prometheus can store series without exploding:
+            // route is a 6-value enum, outcome is three-valued, provider is drawn
+            // from a fixed enum. Router tokens are rolled into the turn total since
+            // callers typically want cost-per-turn, not router vs agent split.
+            var inputTokens = _tokenCounter?.InputTokens;
+            var outputTokens = _tokenCounter?.OutputTokens;
+            if (routerUsage?.InputTokenCount is long ri) inputTokens = (inputTokens ?? 0) + ri;
+            if (routerUsage?.OutputTokenCount is long ro) outputTokens = (outputTokens ?? 0) + ro;
+
+            _metrics.TurnCompleted(
+                route: route.ToString().ToLowerInvariant(),
+                provider: _providerName ?? "unknown",
+                outcome: success ? "success" : (error == null ? "cancelled" : "error"),
+                durationSeconds: durationMs / 1000.0,
+                inputTokens: inputTokens,
+                outputTokens: outputTokens);
         }
 
         private List<ChatClientAgent> SelectAgents(TurnRoute route) => route switch
