@@ -925,6 +925,12 @@ function handleEvent(type, data) {
 
         case 'plan-final': {
             console.log('[plan-final] received', { planLen: (data.plan || '').length, changeSummaryLen: (data.changeSummary || '').length, bufferLen: turn.aggregatorBuffer?.length, diffKind: data.diff?.kind });
+            // Cancel any throttled streaming renderPlan() still pending from the
+            // aggregator buffer. Without this, a late 100ms-throttled render fires
+            // AFTER plan-final has flipped state.planView='diff', re-passes
+            // opts.streaming=true which flips it back to 'full', and the diff
+            // view flashes to Full for one tick.
+            if (turn.planRenderTimer) { clearTimeout(turn.planRenderTimer); turn.planRenderTimer = null; }
             // Prefer the server's finalized plan; fall back to the buffered Aggregator
             // output if the plan field is empty (e.g. Aggregator output started with the
             // "Changes This Turn" heading and SplitPlanAndChanges produced an empty plan).
