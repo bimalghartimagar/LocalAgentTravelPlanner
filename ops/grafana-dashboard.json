@@ -22,7 +22,8 @@
   "panels": [
     {
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
-      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"drawStyle": "line", "fillOpacity": 10, "lineInterpolation": "smooth", "lineWidth": 2}, "unit": "reqps"}, "overrides": []},
+      "description": "Per-route turn throughput. Y-axis auto-scales — typical single-operator workload sits well under 1 req/s. Default unit `reqps` scale would mask it.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"drawStyle": "line", "fillOpacity": 10, "lineInterpolation": "smooth", "lineWidth": 2, "axisSoftMin": 0, "axisSoftMax": 0.5}, "unit": "reqps"}, "overrides": []},
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
       "id": 1,
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi"}},
@@ -54,6 +55,7 @@
     },
     {
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "p50/p95/p99 of end-to-end turn duration, grouped by route. Needs ~5+ observations per route for meaningful quantile spread — a single sample collapses all three lines onto the same bucket boundary. Buckets tuned to [1, 2.5, 5, 10, 20, 30, 45, 60, 90, 120, 180] seconds.",
       "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"drawStyle": "line", "fillOpacity": 10, "lineWidth": 2}, "unit": "s"}, "overrides": []},
       "gridPos": {"h": 10, "w": 24, "x": 0, "y": 8},
       "id": 3,
