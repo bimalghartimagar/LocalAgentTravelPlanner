@@ -20,6 +20,13 @@ RUN dotnet publish Api/LocalAgentTravelPlanner.Api.csproj \
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-preview AS runtime
 WORKDIR /app
 
+# curl is not in the aspnet base image and the docker-compose HEALTHCHECK uses it.
+# Installing here (+~2 MB) keeps the healthcheck self-contained in the container
+# — alternative is a container-native probe but curl is the idiom operators expect.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
 # Create non-root user
 RUN groupadd -r appuser && useradd -r -g appuser -d /app appuser
 
