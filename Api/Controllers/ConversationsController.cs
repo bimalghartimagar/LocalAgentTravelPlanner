@@ -433,10 +433,13 @@ public class ConversationsController : ControllerBase
                 await buf.AppendAsync("init", initPayload, buf.Cancellation.Token);
 
                 var service = BuildService(chatClient, providerName, model);
+                var turnStopwatch = System.Diagnostics.Stopwatch.StartNew();
+                TurnRoute? lastSeenRoute = null;
                 try
                 {
                     await foreach (var progress in service.ContinueConversationStreamingAsync(conv, message, buf.Cancellation.Token))
                     {
+                        if (progress.Status == ProgressStatus.Routed && progress.Route is { } r) lastSeenRoute = r;
                         await EmitProgressToBufferAsync(buf, progress, planBefore);
                     }
                     await _store.UpdateAsync(conv, buf.Cancellation.Token);
@@ -451,6 +454,23 @@ public class ConversationsController : ControllerBase
                 catch (OperationCanceledException)
                 {
                     _logger.LogInformation("Conversation stream cancelled for {ConversationId}", conv.Id);
+                    // TravelPlannerService.LogTurnCompleted never fires on iterator
+                    // cancellation (OCE escapes the yield loop before the final log emit),
+                    // so the IMetricsRecorder call it hosts is bypassed. Emit here from
+                    // the broker runner so conversation_turns_total{outcome="cancelled"}
+                    // actually gets a sample. Route is captured from the Routed SSE event
+                    // as the pipeline progressed; "unknown" if cancellation arrived before
+                    // the router classified. Token counts are null — we don't have access
+                    // to TravelPlannerService's internal TokenCountingChatClient here, and
+                    // a cancelled turn's token spend is partial anyway.
+                    turnStopwatch.Stop();
+                    _metrics.TurnCompleted(
+                        route: lastSeenRoute?.ToString().ToLowerInvariant() ?? "unknown",
+                        provider: (providerName ?? "unknown").ToLowerInvariant(),
+                        outcome: "cancelled",
+                        durationSeconds: turnStopwatch.Elapsed.TotalSeconds,
+                        inputTokens: null,
+                        outputTokens: null);
                     throw;
                 }
                 catch (Exception ex)
@@ -576,11 +596,14 @@ public class ConversationsController : ControllerBase
                 await buf.AppendAsync("init", initPayload, buf.Cancellation.Token);
 
                 var service = BuildService(chatClient, providerName, model);
+                var turnStopwatch = System.Diagnostics.Stopwatch.StartNew();
+                TurnRoute? lastSeenRoute = null;
                 try
                 {
                     await foreach (var progress in service.ResolveDecisionStreamingAsync(
                         conv, approve, feedback, replan, buf.Cancellation.Token))
                     {
+                        if (progress.Status == ProgressStatus.Routed && progress.Route is { } r) lastSeenRoute = r;
                         await EmitProgressToBufferAsync(buf, progress, planBefore);
                     }
                     await _store.UpdateAsync(conv, buf.Cancellation.Token);
@@ -595,6 +618,18 @@ public class ConversationsController : ControllerBase
                 catch (OperationCanceledException)
                 {
                     _logger.LogInformation("Decision stream cancelled for {ConversationId}", conv.Id);
+                    // Same bypass as the message stream: LogTurnCompleted (and its
+                    // IMetricsRecorder.TurnCompleted call) never fires on iterator
+                    // cancellation. Emit the cancelled-outcome sample here so dashboards
+                    // reflect user-initiated cancels on the decision path too.
+                    turnStopwatch.Stop();
+                    _metrics.TurnCompleted(
+                        route: lastSeenRoute?.ToString().ToLowerInvariant() ?? "unknown",
+                        provider: (providerName ?? "unknown").ToLowerInvariant(),
+                        outcome: "cancelled",
+                        durationSeconds: turnStopwatch.Elapsed.TotalSeconds,
+                        inputTokens: null,
+                        outputTokens: null);
                     throw;
                 }
                 catch (Exception ex)

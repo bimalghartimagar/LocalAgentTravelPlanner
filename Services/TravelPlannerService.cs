@@ -1240,7 +1240,10 @@ namespace LocalAgentTravelPlanner.Services
 
             _metrics.TurnCompleted(
                 route: route.ToString().ToLowerInvariant(),
-                provider: _providerName ?? "unknown",
+                // Lowercased so PromQL queries + Grafana panels do not have to care
+                // about casing. Keeps labels consistent with the controller's own
+                // cancellation emission (which also lowercases) and matches `route`.
+                provider: (_providerName ?? "unknown").ToLowerInvariant(),
                 outcome: success ? "success" : (error == null ? "cancelled" : "error"),
                 durationSeconds: durationMs / 1000.0,
                 inputTokens: inputTokens,
