@@ -44,7 +44,11 @@ services:
     environment:
       - LITESTREAM_ACCESS_KEY_ID=${LITESTREAM_ACCESS_KEY_ID:-}
       - LITESTREAM_SECRET_ACCESS_KEY=${LITESTREAM_SECRET_ACCESS_KEY:-}
-      - LITESTREAM_REPLICA_URL=${LITESTREAM_REPLICA_URL:?Set LITESTREAM_REPLICA_URL in .env when using the backup profile}
+      # Default empty so plain `docker compose up` (default profile only) parses without
+      # requiring the var. Litestream itself refuses to start without a replica URL, so
+      # the misconfiguration still surfaces loudly — but only when the operator actually
+      # activates the backup profile via `docker compose --profile backup up`.
+      - LITESTREAM_REPLICA_URL=${LITESTREAM_REPLICA_URL:-}
     volumes:
       - app-data:/data
       - ./litestream.yml:/etc/litestream.yml:ro
